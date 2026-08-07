@@ -1,49 +1,58 @@
 // 音の合成。
 //
-// 花火の音で決定的に効くのは「遅れて届く」こと。開発点までの距離を音速で割った
-// 時間だけ遅らせて鳴らし、さらに距離に応じて
-//   ・振幅を 1/r で減衰（球面波の拡散）
-//   ・高域を空気吸収で削る（遠い花火のドンという低い音になる理由）
-//   ・遅延の長い分だけ残響（地形・建物からの反射）を伸ばす
-// を適用する。
+// 「それらしい効果音」ではなく、爆風の波形と伝播そのものを組み立てている。
+//
+//   音源  : Friedlander 波（爆風の圧力波形）。立ち上がり時間は距離とともに鈍る。
+//   伝播  : 遅延（風の移流込み）・1/r の球面拡散・ISO 9613-1 の周波数別大気吸収
+//           （FIR に焼いて畳み込む）・水面/地面での反射・風上側の影の領域。
+//   定位  : HRTF パンナー。直接音と反射音を別々の方向から鳴らす。
+//   反響  : 地形までの往復時間から作った反射列。ゴロゴロという尾はここから出る。
+//
+// スケジューリングは先読み方式。発音イベントはいったんキューに積み、毎フレーム
+// 「今の受音点位置」で到達時刻を解き直してから、直前になったところで
+// サンプル精度で WebAudio に載せる。こうすると音が飛んでいる最中に観客が
+// 動いても遅延と定位が破綻しない。
+
+import { clamp, smoothstep } from './math.js';
+
+/** 反響を決める地形。firstEcho は最寄りの反射面までの往復時間。 */
+export const ENVIRONMENTS = {
+  water: { label: '水面・海上', firstEcho: 0.30, length: 1.8, density: 14, damp: 3200, level: 0.20, reflectance: 0.95, groundDamp: 12000 },
+  open: { label: '開けた河川敷', firstEcho: 0.75, length: 3.4, density: 26, damp: 1700, level: 0.38, reflectance: 0.55, groundDamp: 2600 },
+  valley: { label: '山あい', firstEcho: 1.35, length: 6.5, density: 34, damp: 950, level: 0.62, reflectance: 0.60, groundDamp: 2200 },
+  city: { label: '市街地', firstEcho: 0.22, length: 3.0, density: 95, damp: 2100, level: 0.46, reflectance: 0.70, groundDamp: 3800 },
+};
+
+const LOOKAHEAD = 0.12;   // これだけ手前になったら実際にスケジュールする [s]
+const FIR_BANDS = 128;    // 大気吸収 FIR の周波数サンプル数
+const BUCKET_RATIO = 1.12; // 吸収 FIR を共有する距離ビンの比
 
 export class AudioEngine {
   constructor() {
     this.ctx = null;
     this.enabled = false;
     this.volume = 0.7;
-    this.refDistance = 260; // この距離を基準に音量を正規化
+    this.refDistance = 300;   // この距離を音量の基準にする
+    this.minDistance = 25;    // これ以上は近づけない（保安距離）
+    this.atmo = null;
+    this.environment = 'open';
+
+    this._queue = [];
+    this._whistles = new Map();
+    this._buckets = new Map();
+    this._shockCache = new Map();
+    this._listener = { pos: [0, 1.7, 300], fwd: [0, 0, -1], up: [0, 1, 0] };
+    this._prop = {};
   }
 
-  /** ユーザー操作の中から呼ぶこと（自動再生制限のため） */
+  attach(atmo) { this.atmo = atmo; }
+
   async enable() {
     if (!this.ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return false;
       this.ctx = new AC();
-
-      this.master = this.ctx.createGain();
-      this.master.gain.value = this.volume;
-
-      this.comp = this.ctx.createDynamicsCompressor();
-      this.comp.threshold.value = -18;
-      this.comp.knee.value = 24;
-      this.comp.ratio.value = 6;
-      this.comp.attack.value = 0.004;
-      this.comp.release.value = 0.28;
-
-      this.master.connect(this.comp);
-      this.comp.connect(this.ctx.destination);
-
-      // 残響（簡易 IR：指数減衰ノイズ）
-      this.reverb = this.ctx.createConvolver();
-      this.reverb.buffer = this._makeIR(2.6, 2.4);
-      this.reverbGain = this.ctx.createGain();
-      this.reverbGain.gain.value = 0.5;
-      this.reverbGain.connect(this.reverb);
-      this.reverb.connect(this.master);
-
-      this.noise = this._makeNoise(3);
+      this._build();
     }
     if (this.ctx.state === 'suspended') await this.ctx.resume();
     this.enabled = true;
@@ -52,21 +61,67 @@ export class AudioEngine {
 
   disable() {
     this.enabled = false;
+    this._queue.length = 0;
+    for (const key of [...this._whistles.keys()]) this.whistleStop(key);
   }
 
   setVolume(v) {
     this.volume = v;
-    if (this.master) this.master.gain.value = v;
+    if (this.master) this.master.gain.setTargetAtTime(v, this.ctx.currentTime, 0.02);
   }
 
-  _makeNoise(seconds) {
+  setEnvironment(key) {
+    this.environment = ENVIRONMENTS[key] ? key : 'open';
+    if (this.ctx) this.reverb.buffer = this._buildReverbIR();
+  }
+
+  get env() { return ENVIRONMENTS[this.environment] || ENVIRONMENTS.open; }
+
+  /** 気温・湿度が変わると大気吸収も変わるので、焼いた FIR を捨てる */
+  invalidateAtmosphere() {
+    for (const b of this._buckets.values()) {
+      try { b.conv.disconnect(); } catch (e) { /* already gone */ }
+    }
+    this._buckets.clear();
+    this._shockCache.clear();
+  }
+
+  // -------------------------------------------------------------------------
+  // グラフの構築
+  // -------------------------------------------------------------------------
+
+  _build() {
+    const ctx = this.ctx;
+
+    this.master = ctx.createGain();
+    this.master.gain.value = this.volume;
+
+    // コンプレッサではなくソフトクリップ。連発で互いにダッキングさせないため。
+    this.limiter = ctx.createWaveShaper();
+    this.limiter.curve = softClipCurve();
+    this.limiter.oversample = '4x';
+
+    this.master.connect(this.limiter);
+    this.limiter.connect(ctx.destination);
+
+    this.reverb = ctx.createConvolver();
+    this.reverb.normalize = false;
+    this.reverb.buffer = this._buildReverbIR();
+    this.reverbBus = ctx.createGain();
+    this.reverbBus.gain.value = 1;
+    this.reverbBus.connect(this.reverb);
+    this.reverb.connect(this.master);
+
+    this.noise = this._buildNoise(3);
+  }
+
+  _buildNoise(seconds) {
     const n = Math.floor(this.ctx.sampleRate * seconds);
     const buf = this.ctx.createBuffer(1, n, this.ctx.sampleRate);
     const d = buf.getChannelData(0);
     let b0 = 0, b1 = 0, b2 = 0;
     for (let i = 0; i < n; i++) {
       const white = Math.random() * 2 - 1;
-      // ややピンク寄りにして自然な質感に
       b0 = 0.99765 * b0 + white * 0.0990460;
       b1 = 0.96300 * b1 + white * 0.2965164;
       b2 = 0.57000 * b2 + white * 1.0526913;
@@ -75,181 +130,560 @@ export class AudioEngine {
     return buf;
   }
 
-  _makeIR(seconds, decay) {
-    const rate = this.ctx.sampleRate;
-    const n = Math.floor(rate * seconds);
-    const buf = this.ctx.createBuffer(2, n, rate);
+  /**
+   * 反響のインパルス応答。
+   * 最寄りの反射面までの往復時間のあとに離散的な反射が届きはじめ、
+   * 時間とともに反射の密度が上がって連続的な唸りになる（＝ゴロゴロ）。
+   */
+  _buildReverbIR() {
+    const e = this.env;
+    const sr = this.ctx.sampleRate;
+    const n = Math.max(1, Math.floor(sr * (e.firstEcho + e.length)));
+    const buf = this.ctx.createBuffer(2, n, sr);
+    const start = Math.floor(sr * e.firstEcho);
+    const damp = Math.exp(-2 * Math.PI * e.damp / sr); // 一次ローパスの係数
+
     for (let ch = 0; ch < 2; ch++) {
       const d = buf.getChannelData(ch);
-      for (let i = 0; i < n; i++) {
-        d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, decay) * 0.5;
+      let lp = 0;
+      for (let i = start; i < n; i++) {
+        const t = (i - start) / sr;
+        const decay = Math.exp(-3.5 * t / e.length);
+        // 反射の密度は時間とともに増える（初期は疎な離散エコー）
+        const density = clamp(e.density * (0.15 + t * 1.8) / sr, 0, 1);
+        const hit = Math.random() < density ? (Math.random() * 2 - 1) : 0;
+        lp = lp * damp + hit * (1 - damp);
+        d[i] = lp * decay;
       }
+      // 畳み込みのパワーゲインは Σh² で決まるので、そこを揃える。
+      // （RMS で正規化すると長い IR ほど桁違いに大きくなってしまう）
+      let energy = 0;
+      for (let i = 0; i < n; i++) energy += d[i] * d[i];
+      const k = Math.sqrt(0.5 / Math.max(energy, 1e-12));
+      for (let i = 0; i < n; i++) d[i] *= k;
     }
     return buf;
   }
 
-  _noiseSource(when, duration, playbackRate = 1) {
+  // -------------------------------------------------------------------------
+  // 大気吸収：距離ビンごとに FIR を焼いて共有する
+  // -------------------------------------------------------------------------
+
+  /**
+   * ISO 9613-1 の吸収曲線を零位相 FIR に落として畳み込む。
+   * α ∝ f² なので周波数軸ではガウス状に落ちる。biquad のローパスでは
+   * 到底再現できないので、周波数サンプリング法で直接 FIR を設計している。
+   */
+  _absorptionIR(distance) {
+    const sr = this.ctx.sampleRate;
+    const K = FIR_BANDS;
+    const N = 2 * K + 1;
+    const c = K;
+    const H = new Float64Array(K + 1);
+    for (let k = 0; k <= K; k++) {
+      const f = Math.max(20, (k / K) * (sr / 2));
+      H[k] = this.atmo.absorptionGain(f, distance);
+    }
+    const buf = this.ctx.createBuffer(1, N, sr);
+    const h = buf.getChannelData(0);
+    for (let n = 0; n < N; n++) {
+      const m = n - c;
+      let s = H[0] + H[K] * Math.cos(Math.PI * m);
+      for (let k = 1; k < K; k++) s += 2 * H[k] * Math.cos((Math.PI * k * m) / K);
+      const w = 0.5 - 0.5 * Math.cos((2 * Math.PI * n) / (N - 1)); // Hann 窓
+      h[n] = (s / (2 * K)) * w;
+    }
+    return buf;
+  }
+
+  /** 距離ビンの入口ノードを返す（なければ作る） */
+  _bucket(distance) {
+    const idx = Math.round(Math.log(Math.max(20, distance) / 20) / Math.log(BUCKET_RATIO));
+    let b = this._buckets.get(idx);
+    if (!b) {
+      const dist = 20 * Math.pow(BUCKET_RATIO, idx);
+      const conv = this.ctx.createConvolver();
+      conv.normalize = false;
+      conv.buffer = this._absorptionIR(dist);
+      conv.connect(this.master);
+      b = { conv, dist, latency: FIR_BANDS / this.ctx.sampleRate };
+      this._buckets.set(idx, b);
+    }
+    return b;
+  }
+
+  // -------------------------------------------------------------------------
+  // 爆風波形
+  // -------------------------------------------------------------------------
+
+  /**
+   * Friedlander 波：p(t) = P·(1 − t/T)·e^{−t/T}
+   * 瞬間的に立ち上がって指数的に落ち、負圧相を経て戻る、爆風の標準的な波形。
+   *
+   *  T（正圧相の継続時間）は Sachs スケーリングで薬量^(1/3) に比例し、
+   *  伝播とともに非線形効果で伸びる（∝ r^{1/4}）。
+   *  立ち上がり時間 τ は距離とともに鈍る。**遠くの花火から「パンッ」という
+   *  破裂感が消えて「ドーン」になるのはこれが原因** なので、距離の関数にしてある。
+   */
+  _shock(charge, distance, sharp) {
+    const sr = this.ctx.sampleRate;
+    const key = `${Math.round(charge * 20)}_${Math.round(Math.log(Math.max(distance, 20)) * 12)}_${sharp ? 1 : 0}`;
+    const cached = this._shockCache.get(key);
+    if (cached) return cached;
+
+    const w13 = Math.cbrt(Math.max(charge, 0.02));
+    const T = (sharp ? 0.0032 : 0.0062) * w13 * Math.pow(Math.max(distance, 30) / 100, 0.25);
+    const rise = clamp(4.0e-6 * Math.pow(Math.max(distance, 10), 0.9), 4e-5, 0.03) * (sharp ? 0.55 : 1);
+    const len = Math.max(64, Math.ceil((rise + T * 9) * sr));
+    const buf = this.ctx.createBuffer(1, len, sr);
+    const d = buf.getChannelData(0);
+    let peak = 1e-6;
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      const lead = t < rise ? smoothstep(0, rise, t) : 1;
+      const tt = Math.max(0, t - rise);
+      const p = (1 - tt / T) * Math.exp(-tt / T);
+      d[i] = lead * p;
+      const a = Math.abs(d[i]);
+      if (a > peak) peak = a;
+    }
+    for (let i = 0; i < len; i++) d[i] /= peak;
+
+    if (this._shockCache.size > 160) this._shockCache.clear();
+    this._shockCache.set(key, buf);
+    return buf;
+  }
+
+  _noiseSource(when, duration, rate = 1) {
     const s = this.ctx.createBufferSource();
     s.buffer = this.noise;
-    s.playbackRate.value = playbackRate;
+    s.playbackRate.value = rate;
     s.loop = true;
-    const off = Math.random() * (this.noise.duration - 0.1);
-    s.start(when, off, duration + 0.05);
+    s.start(when, Math.random() * (this.noise.duration - 0.5), duration + 0.05);
     s.stop(when + duration + 0.05);
     return s;
   }
 
+  // -------------------------------------------------------------------------
+  // 受音点とスケジューラ
+  // -------------------------------------------------------------------------
+
+  updateListener(pos, fwd, up) {
+    const L = this._listener;
+    L.pos[0] = pos[0]; L.pos[1] = pos[1]; L.pos[2] = pos[2];
+    L.fwd[0] = fwd[0]; L.fwd[1] = fwd[1]; L.fwd[2] = fwd[2];
+    L.up[0] = up[0]; L.up[1] = up[1]; L.up[2] = up[2];
+    if (!this.ctx) return;
+    const l = this.ctx.listener;
+    const t = this.ctx.currentTime;
+    if (l.positionX) {
+      l.positionX.setValueAtTime(pos[0], t);
+      l.positionY.setValueAtTime(pos[1], t);
+      l.positionZ.setValueAtTime(pos[2], t);
+      l.forwardX.setValueAtTime(fwd[0], t);
+      l.forwardY.setValueAtTime(fwd[1], t);
+      l.forwardZ.setValueAtTime(fwd[2], t);
+      l.upX.setValueAtTime(up[0], t);
+      l.upY.setValueAtTime(up[1], t);
+      l.upZ.setValueAtTime(up[2], t);
+    } else if (l.setPosition) {
+      l.setPosition(pos[0], pos[1], pos[2]);
+      l.setOrientation(fwd[0], fwd[1], fwd[2], up[0], up[1], up[2]);
+    }
+  }
+
+  /** 発音イベントをキューに積む。実際の時刻は毎フレーム解き直される。 */
+  _enqueue(pos, vel, render) {
+    if (!this.enabled || !this.ctx) return;
+    this._queue.push({
+      emit: this.ctx.currentTime,
+      pos: [pos[0], pos[1], pos[2]],
+      vel: vel ? [vel[0], vel[1], vel[2]] : null,
+      render,
+    });
+  }
+
+  /** 毎フレーム呼ぶ */
+  frame() {
+    if (!this.enabled || !this.ctx || !this.atmo) return;
+    const now = this.ctx.currentTime;
+    const L = this._listener.pos;
+
+    for (let i = this._queue.length - 1; i >= 0; i--) {
+      const ev = this._queue[i];
+      const p = this.atmo.soundPropagation(ev.pos, L, this._prop);
+      const arrival = ev.emit + p.delay;
+      if (arrival <= now + LOOKAHEAD) {
+        this._queue.splice(i, 1);
+        if (arrival > now - 0.5) ev.render(Math.max(arrival, now + 0.004), p, ev);
+      } else if (now - ev.emit > 30) {
+        this._queue.splice(i, 1); // 届かないほど遠い
+      }
+    }
+
+    for (const w of this._whistles.values()) this._updateWhistle(w, now);
+  }
+
+  // -------------------------------------------------------------------------
+  // 伝播の共通処理
+  // -------------------------------------------------------------------------
+
+  /**
+   * 音源から受音点までの経路を組む。返り値の `input` に音を流し込む。
+   *  - 1/r の球面拡散（頭打ちなし）
+   *  - 風上側の影の領域による減衰
+   *  - 大気吸収 FIR（距離ビン共有）
+   *  - 水面/地面の反射（直接音とわずかに遅れ、鏡像の方向から届く）
+   */
+  _path(when, prop, srcPos, gain) {
+    const ctx = this.ctx;
+    const env = this.env;
+    const dist = Math.max(this.minDistance, prop.distance);
+
+    const spread = this.refDistance / dist;
+    const shadow = Math.pow(10, prop.shadowDb / 20);
+
+    const input = ctx.createGain();
+    input.gain.value = gain * spread * shadow;
+
+    const bucket = this._bucket(dist);
+    // ビン中心と実距離の差ぶんの広帯域レベルは 1 kHz で補正する
+    const trim = this.atmo.absorptionGain(1000, dist) / this.atmo.absorptionGain(1000, bucket.dist);
+    const trimGain = ctx.createGain();
+    trimGain.gain.value = clamp(trim, 0.05, 20);
+
+    const direct = ctx.createPanner();
+    configurePanner(direct, srcPos);
+
+    input.connect(trimGain);
+    trimGain.connect(direct);
+    direct.connect(bucket.conv);
+
+    // --- 水面/地面での反射 ---
+    const hs = Math.max(srcPos[1], 0.5);
+    const hl = Math.max(this._listener.pos[1], 0.5);
+    const dx = srcPos[0] - this._listener.pos[0];
+    const dz = srcPos[2] - this._listener.pos[2];
+    const horiz = Math.hypot(dx, dz);
+    const rDirect = Math.hypot(horiz, hs - hl);
+    const rRefl = Math.hypot(horiz, hs + hl);
+    const extra = (rRefl - rDirect) / prop.speed;
+    if (extra > 1e-5 && extra < 0.4 && env.reflectance > 0.01) {
+      const dl = ctx.createDelay(0.5);
+      dl.delayTime.value = extra;
+      const rg = ctx.createGain();
+      rg.gain.value = env.reflectance * (rDirect / rRefl);
+      const rlp = ctx.createBiquadFilter();
+      rlp.type = 'lowpass';
+      rlp.frequency.value = env.groundDamp; // 地面は高域を吸う。水面はほぼ鏡。
+      const rp = ctx.createPanner();
+      configurePanner(rp, [srcPos[0], -srcPos[1], srcPos[2]]); // 鏡像の方向から届く
+      trimGain.connect(dl); dl.connect(rg); rg.connect(rlp); rlp.connect(rp);
+      rp.connect(bucket.conv);
+    }
+
+    return { input, latency: bucket.latency };
+  }
+
+  _reverbSend(input, charge, dist) {
+    const g = this.ctx.createGain();
+    g.gain.value = this.env.level * Math.cbrt(Math.max(charge, 0.02))
+      * Math.sqrt(this.refDistance / Math.max(dist, this.minDistance)) * 0.5;
+    input.connect(g);
+    g.connect(this.reverbBus);
+  }
+
+  // -------------------------------------------------------------------------
+  // 発音
+  // -------------------------------------------------------------------------
+
   /**
    * 開発（破裂）音。
-   * @param {number} distance 観測点からの距離 [m]
-   * @param {number} soundSpeed 音速 [m/s]
-   * @param {number} charge 割薬の相対量
-   * @param {number} cutoff 空気吸収で決まるカットオフ周波数 [Hz]
-   * @param {number} boom パターン由来の音量倍率
-   * @param {boolean} sharp 雷（号砲）のような鋭い音か
+   * @param {object} o {pos, vel, charge, boom, sharp}
    */
-  burst(distance, soundSpeed, charge, cutoff, boom = 1, sharp = false) {
-    if (!this.enabled || !this.ctx) return;
-    const ctx = this.ctx;
-    const delay = distance / soundSpeed;
-    const t = ctx.currentTime + delay;
-    const atten = Math.min(1.6, this.refDistance / Math.max(30, distance));
-    const amp = Math.min(1.0, 0.32 * charge * boom * atten);
-    if (amp < 0.002) return;
+  burst(o) {
+    this._enqueue(o.pos, o.vel, (when, prop) => {
+      const ctx = this.ctx;
+      const dist = Math.max(this.minDistance, prop.distance);
+      const charge = o.charge * (o.boom ?? 1);
+      // 爆風の音圧は Sachs スケーリングで薬量^(1/3) に比例
+      const amp = 1.50 * Math.cbrt(Math.max(charge, 0.02));
 
-    const bus = ctx.createGain();
-    bus.gain.value = 1;
-    bus.connect(this.master);
-    bus.connect(this.reverbGain);
+      const { input, latency } = this._path(when, prop, o.pos, amp);
+      const t = Math.max(ctx.currentTime + 0.002, when - latency);
 
-    // 1) 衝撃波の胴鳴り（低音）
-    const osc = ctx.createOscillator();
-    const og = ctx.createGain();
-    osc.type = 'sine';
-    const f0 = sharp ? 130 : 74 / Math.pow(charge, 0.28);
-    osc.frequency.setValueAtTime(f0, t);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(18, f0 * 0.32), t + (sharp ? 0.22 : 0.55));
-    og.gain.setValueAtTime(0, t);
-    og.gain.linearRampToValueAtTime(amp * 1.1, t + 0.006);
-    og.gain.exponentialRampToValueAtTime(0.0008, t + (sharp ? 0.3 : 0.85));
-    osc.connect(og); og.connect(bus);
-    osc.start(t); osc.stop(t + 1.1);
+      // 1) 衝撃波そのもの
+      const shock = ctx.createBufferSource();
+      shock.buffer = this._shock(charge, dist, !!o.sharp);
+      // 玉自体が動いているぶんのドップラー
+      shock.playbackRate.value = clamp(dopplerRate(o.pos, o.vel, this._listener.pos, prop.speed), 0.5, 2);
+      const sg = ctx.createGain();
+      sg.gain.value = 1;
+      shock.connect(sg); sg.connect(input);
+      shock.start(t);
 
-    // 2) 破裂そのもの（ノイズ）。距離が遠いほど高域が削れる。
-    const dur = sharp ? 0.28 : 0.5;
-    const ns = this._noiseSource(t, dur, 1);
-    const lp = ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(Math.min(cutoff, 9000), t);
-    lp.frequency.exponentialRampToValueAtTime(Math.max(90, cutoff * 0.25), t + dur);
-    lp.Q.value = 0.6;
-    const hp = ctx.createBiquadFilter();
-    hp.type = 'highpass';
-    hp.frequency.value = 40;
-    const ng = ctx.createGain();
-    ng.gain.setValueAtTime(0, t);
-    ng.gain.linearRampToValueAtTime(amp * (sharp ? 1.5 : 0.95), t + 0.004);
-    ng.gain.exponentialRampToValueAtTime(0.0008, t + dur);
-    ns.connect(hp); hp.connect(lp); lp.connect(ng); ng.connect(bus);
+      // 2) 玉皮の破片と星の点火による広帯域成分（衝撃波のすぐ後ろ）
+      const nd = o.sharp ? 0.09 : 0.22;
+      const ns = this._noiseSource(t + 0.004, nd, 1);
+      const nf = ctx.createBiquadFilter();
+      nf.type = 'lowpass';
+      nf.frequency.setValueAtTime(o.sharp ? 6000 : 2600, t);
+      nf.frequency.exponentialRampToValueAtTime(320, t + nd);
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(0, t + 0.004);
+      ng.gain.linearRampToValueAtTime(0.34 * (o.sharp ? 1.5 : 1), t + 0.012);
+      ng.gain.exponentialRampToValueAtTime(0.0004, t + nd);
+      ns.connect(nf); nf.connect(ng); ng.connect(input);
 
-    // 3) 山や建物に反射して返ってくるゴロゴロ（遠いほど長い）
-    const rumbleDur = Math.min(2.6, 0.5 + distance / 260);
-    const rs = this._noiseSource(t + 0.05, rumbleDur, 0.55);
-    const rf = ctx.createBiquadFilter();
-    rf.type = 'lowpass';
-    rf.frequency.value = Math.max(120, Math.min(cutoff * 0.5, 900));
-    const rg = ctx.createGain();
-    rg.gain.setValueAtTime(0, t + 0.05);
-    rg.gain.linearRampToValueAtTime(amp * 0.35, t + 0.14);
-    rg.gain.exponentialRampToValueAtTime(0.0005, t + 0.05 + rumbleDur);
-    rs.connect(rf); rf.connect(rg); rg.connect(bus);
+      this._reverbSend(input, charge, dist);
+    });
   }
 
-  /** 打ち上げ（筒から出る音） */
-  launch(distance, soundSpeed, charge) {
-    if (!this.enabled || !this.ctx) return;
-    const ctx = this.ctx;
-    const t = ctx.currentTime + distance / soundSpeed;
-    const atten = Math.min(1.5, this.refDistance / Math.max(30, distance));
-    const amp = Math.min(0.6, 0.16 * Math.pow(charge, 0.6) * atten);
+  /** 打ち上げ（迫撃筒の発射音）。筒の共鳴を持つ。 */
+  launch(o) {
+    this._enqueue(o.pos, null, (when, prop) => {
+      const ctx = this.ctx;
+      const dist = Math.max(this.minDistance, prop.distance);
+      const amp = 0.75 * Math.cbrt(Math.max(o.charge, 0.02));
+      const { input, latency } = this._path(when, prop, o.pos, amp);
+      const t = Math.max(ctx.currentTime + 0.002, when - latency);
 
-    const ns = this._noiseSource(t, 0.3, 0.8);
-    const lp = ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(1400, t);
-    lp.frequency.exponentialRampToValueAtTime(150, t + 0.28);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0, t);
-    g.gain.linearRampToValueAtTime(amp, t + 0.008);
-    g.gain.exponentialRampToValueAtTime(0.0006, t + 0.3);
-    ns.connect(lp); lp.connect(g); g.connect(this.master);
-    g.connect(this.reverbGain);
+      const shock = ctx.createBufferSource();
+      shock.buffer = this._shock(o.charge * 0.5, Math.max(dist, 60), false);
+      shock.connect(input);
+      shock.start(t);
 
-    const osc = ctx.createOscillator();
-    const og = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(110, t);
-    osc.frequency.exponentialRampToValueAtTime(45, t + 0.25);
-    og.gain.setValueAtTime(0, t);
-    og.gain.linearRampToValueAtTime(amp * 0.9, t + 0.006);
-    og.gain.exponentialRampToValueAtTime(0.0006, t + 0.3);
-    osc.connect(og); og.connect(this.master);
-    osc.start(t); osc.stop(t + 0.35);
+      // 筒の気柱共鳴 f = c / 4L（片側が閉じた管）。L は口径のおよそ 4 倍。
+      const L = Math.max(0.4, (o.caliber || 0.15) * 4);
+      const f = clamp(prop.speed / (4 * L), 25, 400);
+      const ns = this._noiseSource(t, 0.34, 0.7);
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = f;
+      bp.Q.value = 5;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0, t);
+      g.gain.linearRampToValueAtTime(0.5, t + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.0005, t + 0.34);
+      ns.connect(bp); bp.connect(g); g.connect(input);
+
+      this._reverbSend(input, o.charge * 0.5, dist);
+    });
   }
 
-  /** 千輪・爆ぜのパチパチ */
-  crackle(distance, soundSpeed, intensity, duration = 1.6) {
-    if (!this.enabled || !this.ctx) return;
-    const ctx = this.ctx;
-    const t0 = ctx.currentTime + distance / soundSpeed + 0.25;
-    const atten = Math.min(1.4, this.refDistance / Math.max(30, distance));
-    const amp = Math.min(0.5, 0.1 * intensity * atten);
-    if (amp < 0.004) return;
-
-    const bus = ctx.createGain();
-    bus.gain.value = 1;
-    bus.connect(this.master);
-    bus.connect(this.reverbGain);
-
-    const ns = this._noiseSource(t0, duration, 1.6);
-    const bp = ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.value = 3200;
-    bp.Q.value = 1.1;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, t0);
-    // 振幅をランダムに揺らして粒立ちを出す
-    const steps = Math.floor(duration / 0.035);
-    for (let i = 0; i < steps; i++) {
-      const tt = t0 + i * 0.035;
-      const env = Math.pow(1 - i / steps, 1.6);
-      g.gain.setValueAtTime(Math.max(0.0001, amp * env * Math.pow(Math.random(), 1.5)), tt);
-    }
-    g.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
-    ns.connect(bp); bp.connect(g); g.connect(bus);
+  /**
+   * 星ひとつぶんの爆ぜ（千輪・チタンの爆発音）。
+   * 星の実際の位置と燃え抜けた時刻から呼ばれるので、到達時刻のばらつきと
+   * 定位の広がりは幾何から自然に出る。
+   */
+  crackle(o) {
+    this._enqueue(o.pos, o.vel, (when, prop) => {
+      const ctx = this.ctx;
+      const dist = Math.max(this.minDistance, prop.distance);
+      const { input, latency } = this._path(when, prop, o.pos, 0.20 * Math.cbrt(Math.max(o.charge, 0.02)));
+      const t = Math.max(ctx.currentTime + 0.002, when - latency);
+      const dur = 0.035 + Math.random() * 0.05;
+      const ns = this._noiseSource(t, dur, 1.6 + Math.random() * 0.8);
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 1800 + Math.random() * 3200;
+      bp.Q.value = 0.9;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0, t);
+      g.gain.linearRampToValueAtTime(1, t + 0.0008);
+      g.gain.exponentialRampToValueAtTime(0.0005, t + dur);
+      ns.connect(bp); bp.connect(g); g.connect(input);
+    });
   }
 
-  /** 笛（昇り笛） */
-  whistle(distance, soundSpeed, duration) {
+  /** 分火（八方咲き）の小さな破裂 */
+  split(o) {
+    this._enqueue(o.pos, o.vel, (when, prop) => {
+      const ctx = this.ctx;
+      const dist = Math.max(this.minDistance, prop.distance);
+      const charge = Math.max(o.charge, 0.02) * 0.06;
+      const { input, latency } = this._path(when, prop, o.pos, 1.2 * Math.cbrt(charge));
+      const t = Math.max(ctx.currentTime + 0.002, when - latency);
+      const shock = ctx.createBufferSource();
+      shock.buffer = this._shock(charge, dist, true);
+      shock.connect(input);
+      shock.start(t);
+      this._reverbSend(input, charge, dist);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // 昇り笛（連続音・ドップラー）
+  // -------------------------------------------------------------------------
+
+  /**
+   * 上昇中の玉に付いた笛。玉は 130 m/s 近くで遠ざかるので、
+   * 観測される周波数は f·c/(c+v_r) まで下がる（尺玉で 0.73 倍）。
+   * 「今聞こえている音」は過去に放たれたものなので、位置と速度は
+   * 遅延時刻（retarded time）まで遡って評価する。
+   */
+  whistleStart(key, pos, baseFreq = 1150) {
     if (!this.enabled || !this.ctx) return;
     const ctx = this.ctx;
-    const t = ctx.currentTime + distance / soundSpeed;
-    const atten = Math.min(1.2, this.refDistance / Math.max(30, distance));
-    const amp = 0.05 * atten;
     const osc = ctx.createOscillator();
     osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(900, t);
-    osc.frequency.exponentialRampToValueAtTime(1900, t + duration);
+    const vib = ctx.createOscillator();
+    vib.type = 'sine';
+    vib.frequency.value = 11 + Math.random() * 5;
+    const vibGain = ctx.createGain();
+    vibGain.gain.value = 22;
+    vib.connect(vibGain);
+    vibGain.connect(osc.frequency);
+
     const bp = ctx.createBiquadFilter();
     bp.type = 'bandpass';
-    bp.frequency.value = 1500;
-    bp.Q.value = 8;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0, t);
-    g.gain.linearRampToValueAtTime(amp, t + 0.08);
-    g.gain.setValueAtTime(amp, t + duration * 0.85);
-    g.gain.exponentialRampToValueAtTime(0.0004, t + duration);
-    osc.connect(bp); bp.connect(g); g.connect(this.master);
-    osc.start(t); osc.stop(t + duration + 0.05);
+    bp.frequency.value = baseFreq;
+    bp.Q.value = 6;
+
+    const gain = ctx.createGain();
+    gain.gain.value = 0;
+
+    const panner = ctx.createPanner();
+    configurePanner(panner, pos);
+
+    osc.connect(bp); bp.connect(gain); gain.connect(panner);
+    panner.connect(this.master);
+    const send = ctx.createGain();
+    send.gain.value = this.env.level * 0.25;
+    gain.connect(send); send.connect(this.reverbBus);
+
+    osc.start();
+    vib.start();
+
+    this._whistles.set(key, {
+      osc, vib, bp, gain, panner, send, baseFreq,
+      history: [{ t: ctx.currentTime, x: pos[0], y: pos[1], z: pos[2] }],
+      born: ctx.currentTime,
+      dead: false,
+    });
   }
+
+  whistleTrack(key, pos) {
+    const w = this._whistles.get(key);
+    if (!w || w.dead) return;
+    const t = this.ctx.currentTime;
+    const h = w.history;
+    if (t - h[h.length - 1].t > 0.008) {
+      h.push({ t, x: pos[0], y: pos[1], z: pos[2] });
+      // 700 m 先まで見込んで 3 秒ぶん保持すれば足りる
+      while (h.length > 2 && t - h[0].t > 3.5) h.shift();
+    }
+  }
+
+  whistleStop(key) {
+    const w = this._whistles.get(key);
+    if (!w) return;
+    w.dead = true;
+    w.deadAt = this.ctx.currentTime;
+  }
+
+  _sampleHistory(h, t) {
+    if (!h.length) return null;
+    if (t < h[0].t) return null;
+    if (t >= h[h.length - 1].t) return h[h.length - 1];
+    let lo = 0, hi = h.length - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (h[mid].t <= t) lo = mid; else hi = mid;
+    }
+    const a = h[lo], b = h[hi];
+    const u = (t - a.t) / Math.max(1e-6, b.t - a.t);
+    return { t, x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, z: a.z + (b.z - a.z) * u };
+  }
+
+  _updateWhistle(w, now) {
+    const ctx = this.ctx;
+    const L = this._listener.pos;
+    const c = this.atmo.soundSpeedAt(0);
+
+    // 遅延時刻を解く： t_r + |p(t_r) − L| / c = now
+    let tr = now;
+    let p = null;
+    for (let it = 0; it < 4; it++) {
+      p = this._sampleHistory(w.history, tr);
+      if (!p) break;
+      tr = now - Math.hypot(p.x - L[0], p.y - L[1], p.z - L[2]) / c;
+    }
+    p = p && tr >= w.history[0].t ? this._sampleHistory(w.history, tr) : null;
+
+    // まだ音が届いていない／もう鳴り終わった
+    if (!p || (w.dead && tr > w.deadAt)) {
+      w.gain.gain.setTargetAtTime(0, now, 0.02);
+      if (w.dead && (!p || tr > w.deadAt + 0.3)) this._destroyWhistle(w);
+      return;
+    }
+
+    const dx = p.x - L[0], dy = p.y - L[1], dz = p.z - L[2];
+    const r = Math.max(this.minDistance, Math.hypot(dx, dy, dz));
+
+    // 遅延時刻における視線方向の速度
+    const eps = 0.02;
+    const p2 = this._sampleHistory(w.history, Math.min(tr + eps, w.history[w.history.length - 1].t));
+    const r2 = p2 ? Math.hypot(p2.x - L[0], p2.y - L[1], p2.z - L[2]) : r;
+    const vr = (r2 - r) / eps;
+
+    const f = clamp(w.baseFreq * (c / (c + vr)), 120, 6000);
+    w.osc.frequency.setTargetAtTime(f, now, 0.03);
+    w.bp.frequency.setTargetAtTime(f, now, 0.03);
+    w.panner.positionX
+      ? (w.panner.positionX.setTargetAtTime(p.x, now, 0.03),
+         w.panner.positionY.setTargetAtTime(p.y, now, 0.03),
+         w.panner.positionZ.setTargetAtTime(p.z, now, 0.03))
+      : w.panner.setPosition(p.x, p.y, p.z);
+
+    // 狭帯域なので、大気吸収はその周波数での減衰量をゲインに掛ければ厳密
+    const absorb = this.atmo.absorptionGain(f, r, Math.max(0, p.y * 0.5));
+    const prop = this.atmo.soundPropagation([p.x, p.y, p.z], L, this._prop);
+    const shadow = Math.pow(10, prop.shadowDb / 20);
+    const g = 0.30 * (this.refDistance / r) * absorb * shadow;
+    w.gain.gain.setTargetAtTime(clamp(g, 0, 0.5), now, 0.03);
+  }
+
+  _destroyWhistle(w) {
+    try { w.osc.stop(); w.vib.stop(); } catch (e) { /* already stopped */ }
+    try { w.gain.disconnect(); w.panner.disconnect(); w.send.disconnect(); } catch (e) { /* gone */ }
+    for (const [k, v] of this._whistles) if (v === w) this._whistles.delete(k);
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+function configurePanner(p, pos) {
+  p.panningModel = 'HRTF';
+  p.distanceModel = 'inverse';
+  p.refDistance = 1;
+  p.rolloffFactor = 0; // 距離減衰は自前で厳密に掛けるので、向きだけ使う
+  if (p.positionX) {
+    p.positionX.value = pos[0];
+    p.positionY.value = pos[1];
+    p.positionZ.value = pos[2];
+  } else {
+    p.setPosition(pos[0], pos[1], pos[2]);
+  }
+}
+
+/** 音源が受音点から遠ざかる速度によるドップラー比 */
+function dopplerRate(pos, vel, listener, c) {
+  if (!vel) return 1;
+  const dx = pos[0] - listener[0], dy = pos[1] - listener[1], dz = pos[2] - listener[2];
+  const r = Math.hypot(dx, dy, dz) || 1;
+  const vr = (vel[0] * dx + vel[1] * dy + vel[2] * dz) / r;
+  return c / (c + vr);
+}
+
+function softClipCurve() {
+  const n = 2048;
+  const curve = new Float32Array(n);
+  const k = 1.7;
+  const norm = Math.tanh(k);
+  for (let i = 0; i < n; i++) {
+    const x = (i / (n - 1)) * 2 - 1;
+    curve[i] = Math.tanh(k * x) / norm;
+  }
+  return curve;
 }

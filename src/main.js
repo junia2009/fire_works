@@ -2,9 +2,9 @@
 
 import { clamp, lerp, rand, randInt, randn, rng, pick, DEG } from './math.js';
 import { Atmosphere } from './atmosphere.js';
-import { ParticleSystem } from './particles.js';
+import { ParticleSystem, T_SHELL } from './particles.js';
 import { Renderer } from './renderer.js';
-import { AudioEngine } from './audio.js';
+import { AudioEngine, ENVIRONMENTS } from './audio.js';
 import { buildPanel } from './ui.js';
 import { COMPOSITIONS } from './color.js';
 import {
@@ -34,6 +34,7 @@ const config = {
   windDir: 60,
   turbulence: 0.45,
   tempC: 24,
+  humidity: 0.6,
   drag: true,
   timeScale: 1.0,
   // 描画
@@ -53,6 +54,7 @@ const config = {
   // 音
   sound: false,
   volume: 0.7,
+  soundEnv: 'open',
 };
 
 const atmo = new Atmosphere();
@@ -79,12 +81,29 @@ const cam = {
   pitch: 0.34,
 };
 
+const camFwd = new Float32Array(3);
+const camUp = new Float32Array(3);
+
 function updateCamera() {
   cam.position[2] = config.distance;
   const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
   cam.target[0] = cam.position[0] + Math.sin(cam.yaw) * cp * 100;
   cam.target[1] = cam.position[1] + sp * 100;
   cam.target[2] = cam.position[2] + Math.cos(cam.yaw) * cp * 100;
+
+  // 受音点の姿勢。up は前方と直交させておく（HRTF が正しく効くように）
+  const fx = Math.sin(cam.yaw) * cp, fy = sp, fz = Math.cos(cam.yaw) * cp;
+  camFwd[0] = fx; camFwd[1] = fy; camFwd[2] = fz;
+  // right = normalize(forward × worldUp), up = right × forward
+  let rx = -fz, rz = fx;
+  const rl = Math.hypot(rx, rz) || 1;
+  rx /= rl; rz /= rl;
+  camUp[0] = -rz * fy;
+  camUp[1] = rz * fx - rx * fz;
+  camUp[2] = rx * fy;
+  const ul = Math.hypot(camUp[0], camUp[1], camUp[2]) || 1;
+  camUp[0] /= ul; camUp[1] /= ul; camUp[2] /= ul;
+  audio.updateListener(cam.position, camFwd, camUp);
 }
 
 // 打ち上げ地点をちょうど良い仰角で捉える初期姿勢。
@@ -107,7 +126,8 @@ function launch(opts = {}) {
   const key = opts.shellSize || (config.shellSize === 'random' ? pick(SHELL_KEYS) : config.shellSize);
   const patternKey = opts.pattern
     || (config.pattern === 'random' ? randomPattern() : config.pattern);
-  const shell = makeShell(key, patternKey, config.palette === 'random' ? null : config.palette);
+  const shell = makeShell(key, patternKey, config.palette === 'random' ? null : config.palette,
+    { whistle: opts.whistle });
 
   const altitude = opts.altitude || shell.altitude * (0.92 + rng() * 0.16);
   const { v0, fuse } = solveLaunch(shell, altitude, atmo);
@@ -137,8 +157,11 @@ function launch(opts = {}) {
     }
   }
 
-  const d = distanceToCam(padX, 1.5, padZ);
-  audio.launch(d, atmo.soundSpeedAt(0), shell.charge);
+  audio.launch({ pos: [padX, 1.5, padZ], charge: shell.charge, caliber: shell.caliber });
+  if (shell.whistle) {
+    audio.whistleStart(shell.id, [padX, 1.2, padZ], 1000 + rng() * 420);
+    activeWhistles.add(shell.id);
+  }
   return shell;
 }
 
@@ -236,28 +259,61 @@ function updateShow(dt) {
 // イベント処理（開発・分火）
 // ---------------------------------------------------------------------------
 
+const _prop = {};
+
 function processEvents() {
   const evs = ps.events;
   for (let i = 0; i < evs.length; i++) {
     const ev = evs[i];
     if (ev.kind === 'burst') {
       const res = detonate(ps, ev, atmo, cam.position, { density: config.density });
-      const d = distanceToCam(ev.x, ev.y, ev.z);
-      const c = atmo.soundSpeedAt(ev.y * 0.5);
-      audio.burst(d, c, ev.shell.charge, atmo.airAbsorptionCutoff(d), res.boom || 1, !!res.sharp);
-      if (res.secondary === 'crackle') audio.crackle(d, c, ev.shell.charge, 1.8);
-      if (res.secondary === 'crossette') audio.crackle(d, c, ev.shell.charge * 0.5, 0.5);
+      audio.whistleStop(ev.shell.id);
+      activeWhistles.delete(ev.shell.id);
+      audio.burst({
+        pos: [ev.x, ev.y, ev.z], vel: [ev.vx, ev.vy, ev.vz],
+        charge: ev.shell.charge, boom: res.boom || 1, sharp: !!res.sharp,
+      });
+      const p = atmo.soundPropagation([ev.x, ev.y, ev.z], cam.position, _prop);
       lastBurst = {
-        shell: ev.shell, altitude: ev.y, distance: d,
-        delay: d / c, speed: Math.hypot(ev.vx, ev.vy, ev.vz),
+        shell: ev.shell, altitude: ev.y, distance: p.distance,
+        delay: p.delay, speed: Math.hypot(ev.vx, ev.vy, ev.vz),
         diameter: ev.shell.burstR * 2,
         pattern: (PATTERNS[ev.shell.pattern] || {}).label || ev.shell.pattern,
+        upwind: p.shadowDb,
       };
     } else if (ev.kind === 'split') {
       applySplit(ps, ev);
+      audio.split({ pos: [ev.x, ev.y, ev.z], vel: [ev.vx, ev.vy, ev.vz], charge: 1 });
+    } else if (ev.kind === 'crackle') {
+      audio.crackle({ pos: [ev.x, ev.y, ev.z], vel: [ev.vx, ev.vy, ev.vz], charge: 1 });
     }
   }
   evs.length = 0;
+}
+
+// ---------------------------------------------------------------------------
+// 昇り笛：上昇中の玉を毎フレーム追跡し、消えた玉の笛を止める
+// ---------------------------------------------------------------------------
+
+const activeWhistles = new Set();
+const _seenWhistles = new Set();
+const _wpos = [0, 0, 0];
+
+function trackWhistles() {
+  if (!activeWhistles.size) return;
+  _seenWhistles.clear();
+  for (let i = 0; i < ps.n; i++) {
+    if (ps.type[i] !== T_SHELL) continue;
+    const sh = ps.payload[i];
+    if (!sh || !sh.whistle) continue;
+    _seenWhistles.add(sh.id);
+    _wpos[0] = ps.px[i]; _wpos[1] = ps.py[i]; _wpos[2] = ps.pz[i];
+    audio.whistleTrack(sh.id, _wpos);
+  }
+  // 開発せずに消えた玉（着地・寿命切れ）の後始末
+  for (const id of activeWhistles) {
+    if (!_seenWhistles.has(id)) { audio.whistleStop(id); activeWhistles.delete(id); }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -397,6 +453,7 @@ const schema = [
       { type: 'slider', key: 'windDir', label: '風向', min: 0, max: 360, step: 1, unit: '°', digits: 0 },
       { type: 'slider', key: 'turbulence', label: '乱流強度', min: 0, max: 2, step: 0.05, digits: 2 },
       { type: 'slider', key: 'tempC', label: '気温', min: -10, max: 40, step: 0.5, unit: ' ℃', digits: 1 },
+      { type: 'slider', key: 'humidity', label: '湿度', min: 0.02, max: 1, step: 0.01, digits: 0, format: (v) => `${Math.round(v * 100)} %` },
       { type: 'slider', key: 'gravity', label: '重力加速度', min: 0.5, max: 25, step: 0.05, unit: ' m/s²', digits: 2 },
       { type: 'toggle', key: 'drag', label: '空気抵抗' },
       { type: 'slider', key: 'timeScale', label: '時間の流れ', min: 0.05, max: 2, step: 0.05, unit: '×', digits: 2 },
@@ -427,7 +484,9 @@ const schema = [
     controls: [
       { type: 'toggle', key: 'sound', label: '音を鳴らす' },
       { type: 'slider', key: 'volume', label: '音量', min: 0, max: 1, step: 0.01, digits: 2 },
-      { type: 'note', text: '音は距離÷音速だけ遅れて届きます。観覧距離を伸ばすと光ってから音が来るまでの間が長くなります。' },
+      { type: 'select', key: 'soundEnv', label: '地形（反響）',
+        options: Object.keys(ENVIRONMENTS).map((k) => ({ value: k, label: ENVIRONMENTS[k].label })) },
+      { type: 'note', text: '音は距離÷音速だけ遅れて届きます。観覧距離を伸ばすと間が長くなり、立ち上がりが鈍って「パンッ」から「ドーン」に変わります。湿度を下げると高域がよく吸収され、遠くの音がこもります。風上に立つと音が小さくなります。' },
     ],
   },
 ];
@@ -441,7 +500,9 @@ function onConfigChange(key, value) {
     case 'windSpeed': atmo.windSpeed = value; break;
     case 'windDir': atmo.windDirDeg = value; break;
     case 'turbulence': atmo.turbulence = value; break;
-    case 'tempC': atmo.groundTempC = value; break;
+    case 'tempC': atmo.groundTempC = value; audio.invalidateAtmosphere(); break;
+    case 'humidity': atmo.humidity = value; audio.invalidateAtmosphere(); break;
+    case 'soundEnv': audio.setEnvironment(value); break;
     case 'drag': atmo.dragEnabled = value; break;
     case 'smoke': ps.smokeEnabled = value; break;
     case 'resScale': resize(); break;
@@ -482,7 +543,10 @@ atmo.windSpeed = config.windSpeed;
 atmo.windDirDeg = config.windDir;
 atmo.turbulence = config.turbulence;
 atmo.groundTempC = config.tempC;
+atmo.humidity = config.humidity;
 atmo.dragEnabled = config.drag;
+audio.attach(atmo);
+audio.setEnvironment(config.soundEnv);
 ps.smokeEnabled = config.smoke;
 frameShell();
 resize();
@@ -509,6 +573,8 @@ function frame(now) {
   updateShow(rawDt);
   ps.update(dt, atmo);
   processEvents();
+  trackWhistles();
+  audio.frame();
   const t1 = performance.now();
 
   for (let i = 0; i < 3; i++) {
@@ -580,8 +646,9 @@ requestAnimationFrame(frame);
 
 // コンソールから物理パラメータを触れるようにしておく
 window.fireworks = {
-  ps, atmo, cam, config, launch, finale, schedule, solveLaunch, SHELLS, PATTERNS,
+  ps, atmo, cam, config, audio, launch, finale, schedule, solveLaunch, SHELLS, PATTERNS,
   reset() { ps.clear(); pending.length = 0; lastBurst = null; },
+  async soundOn() { config.sound = true; panel.syncAll(); return audio.enable(); },
 };
 
 // 起動直後に一発

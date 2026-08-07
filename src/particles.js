@@ -22,6 +22,7 @@ export const FX_CRACKLE = 2;
 export const FX_STROBE = 4;
 export const FX_SPLIT = 8;
 export const FX_SMOKE = 16;
+export const FX_ANNOUNCED = 32; // 音を鳴らし済み（爆ぜの二重発音を防ぐ）
 
 const FLOAT_FIELDS = [
   'px', 'py', 'pz', 'vx', 'vy', 'vz',
@@ -44,6 +45,8 @@ export class ParticleSystem {
     this.instances = new Float32Array(capacity * INSTANCE_STRIDE);
     this.events = [];           // 燃焼イベント（音や次段の玉に使う）
     this.quality = 1.0;         // 尾を引く粒の密度スケール
+    // 爆ぜる星は数百個あるので、音源分布からこの割合だけ抽出して発音する
+    this.crackleSampling = 0.09;
     this.timeScale = 1.0;
     this.smokeEnabled = true;
 
@@ -383,6 +386,18 @@ export class ParticleSystem {
     if (fxb & FX_CRACKLE) {
       const frac = this.radius[i] / this.r0[i];
       if (frac < 0.62) {
+        // 星ごとに燃え抜ける時刻も位置も違う。その一部を音源として抽出すると、
+        // 到達時刻のばらつきと定位の広がりが幾何からそのまま出る。
+        if (!(this.fx[i] & FX_ANNOUNCED)) {
+          this.fx[i] |= FX_ANNOUNCED;
+          if (rng() < this.crackleSampling) {
+            this.events.push({
+              kind: 'crackle',
+              x: this.px[i], y: this.py[i], z: this.pz[i],
+              vx: this.vx[i], vy: this.vy[i], vz: this.vz[i],
+            });
+          }
+        }
         this.trailAcc[i] += dt * 170 * this.quality;
         while (this.trailAcc[i] >= 1) {
           this.trailAcc[i] -= 1;

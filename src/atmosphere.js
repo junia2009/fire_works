@@ -34,13 +34,15 @@ export class Atmosphere {
     return this.groundTempK - LAPSE * Math.max(0, y);
   }
 
-  /** 高度 y[m] の空気密度 [kg/m^3]（気圧の高度変化を含む barometric formula） */
-  densityAt(y) {
-    const T0 = this.groundTempK;
-    const T = this.temperatureAt(y);
+  /** 高度 y[m] の気圧 [Pa]（barometric formula） */
+  pressureAt(y) {
     const exponent = G0 / (R_SPECIFIC * LAPSE); // ≈ 5.2559
-    const p = this.pressure * Math.pow(T / T0, exponent);
-    return p / (R_SPECIFIC * T);
+    return this.pressure * Math.pow(this.temperatureAt(y) / this.groundTempK, exponent);
+  }
+
+  /** 高度 y[m] の空気密度 [kg/m^3] */
+  densityAt(y) {
+    return this.pressureAt(y) / (R_SPECIFIC * this.temperatureAt(y));
   }
 
   /** 空気の粘性係数 [Pa·s]（Sutherland の式）— Reynolds 数に必要 */
@@ -106,9 +108,66 @@ export class Atmosphere {
     return Math.exp(-beta * distance);
   }
 
-  /** 空気による音の高域吸収の目安（カットオフ周波数 [Hz]） */
-  airAbsorptionCutoff(distance) {
-    const d = Math.max(1, distance);
-    return clamp(22000 * Math.exp(-d / (420 + 700 * (1 - this.humidity))), 220, 20000);
+  /**
+   * 大気による音の吸収係数 [dB/m]。ISO 9613-1 に従う。
+   *
+   * 酸素と窒素の分子の振動緩和による吸収が主で、緩和周波数 frO / frN が
+   * 水蒸気のモル濃度に強く依存する。そのため
+   *   **乾いた空気ほど高域をよく吸収する**（20 ℃ / 4 kHz で 10%RH ≈ 110 dB/km,
+   *   50%RH ≈ 27 dB/km と 4 倍近い差がある）。
+   * 直感と逆だが、遠くの花火が湿った夏の夜によく聞こえるのはこのため。
+   */
+  absorptionCoefficient(freq, altitude = 0) {
+    const T = this.temperatureAt(altitude);
+    const T0 = 293.15;   // 基準温度 20 ℃
+    const T01 = 273.16;  // 水の三重点
+    const pr = 101325;
+    const pa = this.pressureAt(altitude);
+
+    // 飽和水蒸気圧比 → 水蒸気のモル濃度 h [%]
+    const psatRatio = Math.pow(10, -6.8346 * Math.pow(T01 / T, 1.261) + 4.6151);
+    const h = clamp(this.humidity, 0, 1) * 100 * psatRatio * (pr / pa);
+
+    // 酸素・窒素の振動緩和周波数
+    const frO = (pa / pr) * (24 + 4.04e4 * h * (0.02 + h) / (0.391 + h));
+    const frN = (pa / pr) * Math.pow(T / T0, -0.5)
+      * (9 + 280 * h * Math.exp(-4.170 * (Math.pow(T / T0, -1 / 3) - 1)));
+
+    const f2 = freq * freq;
+    const classical = 1.84e-11 * (pr / pa) * Math.sqrt(T / T0);
+    const relaxation = Math.pow(T / T0, -2.5) * (
+      0.01275 * Math.exp(-2239.1 / T) / (frO + f2 / frO)
+      + 0.1068 * Math.exp(-3352.0 / T) / (frN + f2 / frN)
+    );
+    return 8.686 * f2 * (classical + relaxation);
+  }
+
+  /** 距離 distance[m] を伝わったあとの振幅比（0..1） */
+  absorptionGain(freq, distance, altitude = 0) {
+    return Math.pow(10, -this.absorptionCoefficient(freq, altitude) * distance / 20);
+  }
+
+  /**
+   * 風による音の伝播への影響。
+   *  advection : 実効音速 c + u·r̂（風下は速く、風上は遅く届く）
+   *  shadow    : 風上側で音が上方へ屈折してできる影の領域による減衰 [dB]
+   * 影の領域の厳密な扱いには屈折線追跡が要るため、減衰量は実測に合わせた
+   * 経験式（風上成分と距離に比例、最大 20 dB）で近似している。
+   */
+  soundPropagation(from, to, out = {}) {
+    const dx = to[0] - from[0], dy = to[1] - from[1], dz = to[2] - from[2];
+    const dist = Math.hypot(dx, dy, dz) || 1e-6;
+    const w = this._windTmp || (this._windTmp = [0, 0, 0]);
+    this.windAt((from[0] + to[0]) * 0.5, Math.max(0, (from[1] + to[1]) * 0.5), (from[2] + to[2]) * 0.5, w);
+    // 音源→受音点の向きに沿った風速成分
+    const along = (w[0] * dx + w[1] * dy + w[2] * dz) / dist;
+    const c = this.soundSpeedAt(Math.max(0, (from[1] + to[1]) * 0.5));
+    out.distance = dist;
+    out.speed = Math.max(80, c + along);
+    out.delay = dist / out.speed;
+    out.upwind = Math.max(0, -along);
+    // 影の領域は音線が上に曲がりきって初めてできるので、弱い風では効かない
+    out.shadowDb = -Math.min(20, 1.2 * Math.max(0, out.upwind - 1) * Math.sqrt(dist / 300));
+    return out;
   }
 }
