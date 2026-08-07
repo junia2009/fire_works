@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>花火シミュレーター — 物理演算による打ち上げ花火</title>
+<meta name="description" content="空気抵抗・風・燃焼・黒体放射・音速までモデル化した、物理演算ベースの打ち上げ花火シミュレーター。">
+<meta name="theme-color" content="#05070f">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎆</text></svg>">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+
+<canvas id="view"></canvas>
+
+<div id="loading">
+  <div class="spark"></div>
+  <p>読み込み中…</p>
+</div>
+
+<div id="fatal">
+  <div>
+    <h2>WebGL2 が使えません</h2>
+    <p id="fatal-msg"></p>
+    <p class="dim">最新の Chrome / Edge / Firefox / Safari でお試しください。</p>
+  </div>
+</div>
+
+<header id="hud">
+  <div id="hud-left">
+    <h1>花火シミュレーター</h1>
+    <div class="hud-line"><span id="hud-fps">— fps</span> · <span id="hud-count">粒子 0</span></div>
+  </div>
+</header>
+
+<div id="readout"></div>
+
+<div id="toast"></div>
+
+<aside id="panel">
+  <button id="panel-toggle" type="button" aria-label="設定">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8">
+      <circle cx="12" cy="12" r="3.2"/>
+      <path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1"/>
+    </svg>
+  </button>
+  <div id="panel-scroll">
+    <div id="panel-head">
+      <strong>設定</strong>
+      <span class="dim">ドラッグで視点 / ホイールでズーム / Space で打ち上げ / H でUI非表示</span>
+    </div>
+    <div id="panel-body"></div>
+    <footer id="panel-foot">
+      <details>
+        <summary>この画面で計算していること</summary>
+        <ul>
+          <li><b>弾道</b> — 二次抗力 <i>dv/dt = −k|v|v</i> を陰的に積分。到達高度から初速と導火線の長さを逆算しています。</li>
+          <li><b>空気</b> — 国際標準大気の気温減率と気圧式から高度ごとの密度・粘性を計算し、Reynolds 数から抗力係数 C<sub>d</sub> を求めています。</li>
+          <li><b>風</b> — べき法則による高度シアと、移流する 3D ノイズによる乱流。</li>
+          <li><b>星の燃焼</b> — 表面が一定速度で後退する線燃焼モデル。半径と質量が減り、放射光度は表面積×T⁴ に従います。</li>
+          <li><b>発光色</b> — プランクの法則を CIE 等色関数で積分した黒体色に、Sr・Ba・Cu・Na などの炎色反応を配合比で混ぜています。</li>
+          <li><b>音</b> — 距離÷音速の遅延、1/r の減衰、空気吸収による高域の欠落。</li>
+        </ul>
+      </details>
+    </footer>
+  </div>
+</aside>
+
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
