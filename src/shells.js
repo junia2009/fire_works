@@ -470,7 +470,7 @@ export const PATTERNS = {
         comps: [compOf(ctx.palette[0])], fx: FX_TRAIL | FX_SPLIT, trailRate: 45,
         splitTime: 1.35, splitSpec: { count: 4, speed: s.burstR * 0.22, comp: child, radius: s.starR * 0.9 },
       });
-      return { boom: 1.0, secondary: 'crossette' };
+      return { boom: 1.0 };
     },
   },
 
@@ -482,7 +482,7 @@ export const PATTERNS = {
         count: s.stars * 1.1 * ctx.density, radius: s.starR * 0.85, burstR: s.burstR * 0.9,
         comps: [compOf(ctx.palette[0]), COMPOSITIONS.titanium], fx: FX_CRACKLE, jitterAngle: 0.06,
       });
-      return { boom: 1.0, secondary: 'crackle' };
+      return { boom: 1.0 };
     },
   },
 
@@ -585,13 +585,18 @@ export function applySplit(ps, ev) {
   ps.spawnFlash(ev.x, ev.y, ev.z, 2.5, 1.4, 0.07);
 }
 
+let shellSerial = 0;
+
 /** ランダムな玉の仕様を作る */
-export function makeShell(shellKey, patternKey, paletteScheme) {
+export function makeShell(shellKey, patternKey, paletteScheme, opts = {}) {
   const base = SHELLS[shellKey] || SHELLS['5go'];
   return {
     ...base,
     key: shellKey,
     pattern: patternKey || randomPattern(),
     palette: makePalette(paletteScheme),
+    // 昇り笛。実際の花火でも付いている玉は一部なので確率で決める。
+    whistle: opts.whistle ?? (rng() < 0.22),
+    id: ++shellSerial,
   };
 }
