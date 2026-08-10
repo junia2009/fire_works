@@ -55,6 +55,7 @@ const config = {
   sound: false,
   volume: 0.7,
   soundEnv: 'open',
+  whistles: false,
 };
 
 const atmo = new Atmosphere();
@@ -158,8 +159,7 @@ function launch(opts = {}) {
   }
 
   audio.launch({ pos: [padX, 1.5, padZ], charge: shell.charge, caliber: shell.caliber });
-  if (shell.whistle) {
-    audio.whistleStart(shell.id, [padX, 1.2, padZ], 1000 + rng() * 420);
+  if (shell.whistle && audio.whistleStart(shell.id, [padX, 1.2, padZ], 700 + rng() * 700)) {
     activeWhistles.add(shell.id);
   }
   return shell;
@@ -298,6 +298,7 @@ function processEvents() {
 const activeWhistles = new Set();
 const _seenWhistles = new Set();
 const _wpos = [0, 0, 0];
+const _wvel = [0, 0, 0];
 
 function trackWhistles() {
   if (!activeWhistles.size) return;
@@ -308,7 +309,8 @@ function trackWhistles() {
     if (!sh || !sh.whistle) continue;
     _seenWhistles.add(sh.id);
     _wpos[0] = ps.px[i]; _wpos[1] = ps.py[i]; _wpos[2] = ps.pz[i];
-    audio.whistleTrack(sh.id, _wpos);
+    _wvel[0] = ps.vx[i]; _wvel[1] = ps.vy[i]; _wvel[2] = ps.vz[i];
+    audio.whistleTrack(sh.id, _wpos, _wvel);
   }
   // 開発せずに消えた玉（着地・寿命切れ）の後始末
   for (const id of activeWhistles) {
@@ -484,6 +486,7 @@ const schema = [
     controls: [
       { type: 'toggle', key: 'sound', label: '音を鳴らす' },
       { type: 'slider', key: 'volume', label: '音量', min: 0, max: 1, step: 0.01, digits: 2 },
+      { type: 'toggle', key: 'whistles', label: '昇り笛' },
       { type: 'select', key: 'soundEnv', label: '地形（反響）',
         options: Object.keys(ENVIRONMENTS).map((k) => ({ value: k, label: ENVIRONMENTS[k].label })) },
       { type: 'note', text: '音は距離÷音速だけ遅れて届きます。観覧距離を伸ばすと間が長くなり、立ち上がりが鈍って「パンッ」から「ドーン」に変わります。湿度を下げると高域がよく吸収され、遠くの音がこもります。風上に立つと音が小さくなります。' },
@@ -503,6 +506,7 @@ function onConfigChange(key, value) {
     case 'tempC': atmo.groundTempC = value; audio.invalidateAtmosphere(); break;
     case 'humidity': atmo.humidity = value; audio.invalidateAtmosphere(); break;
     case 'soundEnv': audio.setEnvironment(value); break;
+    case 'whistles': audio.whistlesEnabled = value; break;
     case 'drag': atmo.dragEnabled = value; break;
     case 'smoke': ps.smokeEnabled = value; break;
     case 'resScale': resize(); break;
@@ -547,6 +551,7 @@ atmo.humidity = config.humidity;
 atmo.dragEnabled = config.drag;
 audio.attach(atmo);
 audio.setEnvironment(config.soundEnv);
+audio.whistlesEnabled = config.whistles;
 ps.smokeEnabled = config.smoke;
 frameShell();
 resize();

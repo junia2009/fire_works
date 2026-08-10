@@ -36,6 +36,8 @@ export class AudioEngine {
     this.minDistance = 25;    // これ以上は近づけない（保安距離）
     this.atmo = null;
     this.environment = 'open';
+    this.whistlesEnabled = true;
+    this.maxWhistles = 2;      // 同時に鳴らす昇り笛の上限
 
     this._queue = [];
     this._whistles = new Map();
@@ -523,22 +525,49 @@ export class AudioEngine {
    * 遅延時刻（retarded time）まで遡って評価する。
    */
   whistleStart(key, pos, baseFreq = 1150) {
-    if (!this.enabled || !this.ctx) return;
+    if (!this.enabled || !this.ctx || !this.whistlesEnabled) return false;
+    // 同時に何本も鳴ると、ドップラーで少しずつずれた音同士がうなって
+    // サイレンのように聞こえてしまう。本数を絞る。
+    if (this._whistles.size >= this.maxWhistles) return false;
+
+    // 近い周波数の笛が同時に鳴るとうなり（10 Hz 差なら 10 Hz の唸り）が出て
+    // サイレンのように聞こえる。既に鳴っている笛から十分離す。
+    for (let tries = 0; tries < 12; tries++) {
+      let tooClose = false;
+      for (const w of this._whistles.values()) {
+        if (Math.abs(w.baseFreq - baseFreq) < baseFreq * 0.12) { tooClose = true; break; }
+      }
+      if (!tooClose) break;
+      baseFreq = 700 + Math.random() * 700;
+    }
+
     const ctx = this.ctx;
+
+    // 音色：三角波（倍音が 1/n² で落ちる）を軽くローパスし、息のノイズを少し足す。
+    // のこぎり波＋共振バンドパスはブザーになるので使わない。
     const osc = ctx.createOscillator();
-    osc.type = 'sawtooth';
+    osc.type = 'triangle';
+
     const vib = ctx.createOscillator();
     vib.type = 'sine';
-    vib.frequency.value = 11 + Math.random() * 5;
+    vib.frequency.value = 5.0 + Math.random() * 1.6;
     const vibGain = ctx.createGain();
-    vibGain.gain.value = 22;
+    vibGain.gain.value = 6;
     vib.connect(vibGain);
     vibGain.connect(osc.frequency);
 
-    const bp = ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.value = baseFreq;
-    bp.Q.value = 6;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = baseFreq * 2.2;
+    lp.Q.value = 0.7;
+
+    const breath = this._noiseSource(ctx.currentTime, 3600, 1);
+    const bnd = ctx.createBiquadFilter();
+    bnd.type = 'bandpass';
+    bnd.frequency.value = baseFreq;
+    bnd.Q.value = 3;
+    const breathGain = ctx.createGain();
+    breathGain.gain.value = 0.16;
 
     const gain = ctx.createGain();
     gain.gain.value = 0;
@@ -546,30 +575,36 @@ export class AudioEngine {
     const panner = ctx.createPanner();
     configurePanner(panner, pos);
 
-    osc.connect(bp); bp.connect(gain); gain.connect(panner);
+    osc.connect(lp); lp.connect(gain);
+    breath.connect(bnd); bnd.connect(breathGain); breathGain.connect(gain);
+    gain.connect(panner);
     panner.connect(this.master);
     const send = ctx.createGain();
-    send.gain.value = this.env.level * 0.25;
+    send.gain.value = this.env.level * 0.12;
     gain.connect(send); send.connect(this.reverbBus);
 
     osc.start();
     vib.start();
 
     this._whistles.set(key, {
-      osc, vib, bp, gain, panner, send, baseFreq,
-      history: [{ t: ctx.currentTime, x: pos[0], y: pos[1], z: pos[2] }],
+      osc, vib, lp, bnd, breath, gain, panner, send, baseFreq,
+      history: [{ t: ctx.currentTime, x: pos[0], y: pos[1], z: pos[2], vx: 0, vy: 0, vz: 0 }],
       born: ctx.currentTime,
       dead: false,
     });
+    return true;
   }
 
-  whistleTrack(key, pos) {
+  whistleTrack(key, pos, vel) {
     const w = this._whistles.get(key);
     if (!w || w.dead) return;
     const t = this.ctx.currentTime;
     const h = w.history;
     if (t - h[h.length - 1].t > 0.008) {
-      h.push({ t, x: pos[0], y: pos[1], z: pos[2] });
+      h.push({
+        t, x: pos[0], y: pos[1], z: pos[2],
+        vx: vel ? vel[0] : 0, vy: vel ? vel[1] : 0, vz: vel ? vel[2] : 0,
+      });
       // 700 m 先まで見込んで 3 秒ぶん保持すれば足りる
       while (h.length > 2 && t - h[0].t > 3.5) h.shift();
     }
@@ -593,7 +628,11 @@ export class AudioEngine {
     }
     const a = h[lo], b = h[hi];
     const u = (t - a.t) / Math.max(1e-6, b.t - a.t);
-    return { t, x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, z: a.z + (b.z - a.z) * u };
+    return {
+      t,
+      x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, z: a.z + (b.z - a.z) * u,
+      vx: a.vx + (b.vx - a.vx) * u, vy: a.vy + (b.vy - a.vy) * u, vz: a.vz + (b.vz - a.vz) * u,
+    };
   }
 
   _updateWhistle(w, now) {
@@ -621,15 +660,16 @@ export class AudioEngine {
     const dx = p.x - L[0], dy = p.y - L[1], dz = p.z - L[2];
     const r = Math.max(this.minDistance, Math.hypot(dx, dy, dz));
 
-    // 遅延時刻における視線方向の速度
-    const eps = 0.02;
-    const p2 = this._sampleHistory(w.history, Math.min(tr + eps, w.history[w.history.length - 1].t));
-    const r2 = p2 ? Math.hypot(p2.x - L[0], p2.y - L[1], p2.z - L[2]) : r;
-    const vr = (r2 - r) / eps;
+    // 遅延時刻における視線方向の速度。速度そのものを記録してあるので、
+    // 位置の差分を取る必要がない（差分だと階段状になって音程が揺れる）。
+    const vr = (p.vx * dx + p.vy * dy + p.vz * dz) / r;
 
-    const f = clamp(w.baseFreq * (c / (c + vr)), 120, 6000);
-    w.osc.frequency.setTargetAtTime(f, now, 0.03);
-    w.bp.frequency.setTargetAtTime(f, now, 0.03);
+    // 星の燃焼が進むと笛の音程は少し上がる。ドップラーはそれを押し下げる。
+    const rising = w.baseFreq * (1 + 0.16 * clamp((tr - w.born) / 5, 0, 1));
+    const f = clamp(rising * (c / (c + vr)), 200, 4000);
+    w.osc.frequency.setTargetAtTime(f, now, 0.06);
+    w.lp.frequency.setTargetAtTime(f * 2.2, now, 0.06);
+    w.bnd.frequency.setTargetAtTime(f, now, 0.06);
     w.panner.positionX
       ? (w.panner.positionX.setTargetAtTime(p.x, now, 0.03),
          w.panner.positionY.setTargetAtTime(p.y, now, 0.03),
@@ -640,12 +680,14 @@ export class AudioEngine {
     const absorb = this.atmo.absorptionGain(f, r, Math.max(0, p.y * 0.5));
     const prop = this.atmo.soundPropagation([p.x, p.y, p.z], L, this._prop);
     const shadow = Math.pow(10, prop.shadowDb / 20);
-    const g = 0.30 * (this.refDistance / r) * absorb * shadow;
-    w.gain.gain.setTargetAtTime(clamp(g, 0, 0.5), now, 0.03);
+    // 昇り笛は本物でも「静かな瞬間にかすかに聞こえる」程度。破裂音より
+    // ずっと下に置く（ここを上げすぎるとサイレンのように聞こえる）。
+    const g = 0.045 * (this.refDistance / r) * absorb * shadow;
+    w.gain.gain.setTargetAtTime(clamp(g, 0, 0.12), now, 0.05);
   }
 
   _destroyWhistle(w) {
-    try { w.osc.stop(); w.vib.stop(); } catch (e) { /* already stopped */ }
+    try { w.osc.stop(); w.vib.stop(); w.breath.stop(); } catch (e) { /* already stopped */ }
     try { w.gain.disconnect(); w.panner.disconnect(); w.send.disconnect(); } catch (e) { /* gone */ }
     for (const [k, v] of this._whistles) if (v === w) this._whistles.delete(k);
   }
