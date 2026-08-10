@@ -15,12 +15,17 @@
 
 import { clamp, smoothstep } from './math.js';
 
-/** 反響を決める地形。firstEcho は最寄りの反射面までの往復時間。 */
+/**
+ * 反響を決める地形。
+ *  firstEcho : 最寄りの反射面までの往復時間 [s]
+ *  diffuse   : 反射が重なり合って連続音になるまでの時間 [s]
+ *  length    : 尾の長さ [s]
+ */
 export const ENVIRONMENTS = {
-  water: { label: '水面・海上', firstEcho: 0.30, length: 1.8, density: 14, damp: 3200, level: 0.20, reflectance: 0.95, groundDamp: 12000 },
-  open: { label: '開けた河川敷', firstEcho: 0.75, length: 3.4, density: 26, damp: 1700, level: 0.38, reflectance: 0.55, groundDamp: 2600 },
-  valley: { label: '山あい', firstEcho: 1.35, length: 6.5, density: 34, damp: 950, level: 0.62, reflectance: 0.60, groundDamp: 2200 },
-  city: { label: '市街地', firstEcho: 0.22, length: 3.0, density: 95, damp: 2100, level: 0.46, reflectance: 0.70, groundDamp: 3800 },
+  water: { label: '水面・海上', firstEcho: 0.10, diffuse: 0.30, length: 1.5, damp: 1100, level: 0.20, reflectance: 0.95, groundDamp: 12000, extraPath: 260 },
+  open: { label: '開けた河川敷', firstEcho: 0.16, diffuse: 0.38, length: 2.6, damp: 650, level: 0.32, reflectance: 0.55, groundDamp: 2600, extraPath: 520 },
+  valley: { label: '山あい', firstEcho: 0.24, diffuse: 0.55, length: 5.5, damp: 420, level: 0.55, reflectance: 0.60, groundDamp: 2200, extraPath: 900 },
+  city: { label: '市街地', firstEcho: 0.06, diffuse: 0.22, length: 2.2, damp: 800, level: 0.42, reflectance: 0.70, groundDamp: 3800, extraPath: 320 },
 };
 
 const LOOKAHEAD = 0.12;   // これだけ手前になったら実際にスケジュールする [s]
@@ -47,7 +52,7 @@ export class AudioEngine {
     this._prop = {};
   }
 
-  attach(atmo) { this.atmo = atmo; }
+  attach(atmo) { this.atmo = atmo; this._refreshReverbAbsorb(); }
 
   async enable() {
     if (!this.ctx) {
@@ -74,7 +79,16 @@ export class AudioEngine {
 
   setEnvironment(key) {
     this.environment = ENVIRONMENTS[key] ? key : 'open';
-    if (this.ctx) this.reverb.buffer = this._buildReverbIR();
+    if (this.ctx) {
+      this.reverb.buffer = this._buildReverbIR();
+      this._refreshReverbAbsorb();
+    }
+  }
+
+  /** 反射の余分な行路ぶんの大気吸収 FIR を作り直す */
+  _refreshReverbAbsorb() {
+    if (!this.ctx || !this.atmo || !this.reverbAbsorb) return;
+    this.reverbAbsorb.buffer = this._absorptionIR(this.env.extraPath);
   }
 
   get env() { return ENVIRONMENTS[this.environment] || ENVIRONMENTS.open; }
@@ -86,6 +100,7 @@ export class AudioEngine {
     }
     this._buckets.clear();
     this._shockCache.clear();
+    this._refreshReverbAbsorb();
   }
 
   // -------------------------------------------------------------------------
@@ -109,12 +124,50 @@ export class AudioEngine {
     this.reverb = ctx.createConvolver();
     this.reverb.normalize = false;
     this.reverb.buffer = this._buildReverbIR();
+
+    // 反射音は地形まで往復するぶん行路が長い。その余分な距離ぶんの
+    // 大気吸収を通す（ここを省くと、遠回りしてきた音の方が直接音より
+    // 高域が残ってしまい、鳴りが「ざわめき」のように聞こえる）。
+    this.reverbAbsorb = ctx.createConvolver();
+    this.reverbAbsorb.normalize = false;
+
     this.reverbBus = ctx.createGain();
     this.reverbBus.gain.value = 1;
-    this.reverbBus.connect(this.reverb);
+    this.reverbBus.connect(this.reverbAbsorb);
+    this.reverbAbsorb.connect(this.reverb);
     this.reverb.connect(this.master);
+    this._refreshReverbAbsorb();
 
     this.noise = this._buildNoise(3);
+    this.cracklePool = [];
+    for (let i = 0; i < 10; i++) this.cracklePool.push(this._buildCrackleTrain());
+  }
+
+  /**
+   * 爆ぜの粒。星ひとつが爆ぜるとき、金属が細かく飛び散って
+   * 数ミリ秒の破裂が何度も連続する。1 発を 1 粒の音にすると
+   * 「ポッ…ポッ」と離れて聞こえて拍手のようになってしまうので、
+   * 1 イベントぶんを微小破裂の連続として持たせる。
+   */
+  _buildCrackleTrain() {
+    const sr = this.ctx.sampleRate;
+    const len = Math.ceil(0.20 * sr);
+    const buf = this.ctx.createBuffer(1, len, sr);
+    const d = buf.getChannelData(0);
+    const n = 5 + Math.floor(Math.random() * 8);
+    for (let k = 0; k < n; k++) {
+      const at = Math.floor(Math.random() * (len - 400));
+      const amp = 0.3 + Math.random() * 0.7;
+      const tau = (0.00025 + Math.random() * 0.0007) * sr; // 0.25〜0.95 ms
+      const span = Math.min(len - at, Math.ceil(tau * 7));
+      for (let i = 0; i < span; i++) {
+        d[at + i] += amp * (Math.random() * 2 - 1) * Math.exp(-i / tau);
+      }
+    }
+    let peak = 1e-6;
+    for (let i = 0; i < len; i++) peak = Math.max(peak, Math.abs(d[i]));
+    for (let i = 0; i < len; i++) d[i] /= peak;
+    return buf;
   }
 
   _buildNoise(seconds) {
@@ -134,8 +187,12 @@ export class AudioEngine {
 
   /**
    * 反響のインパルス応答。
-   * 最寄りの反射面までの往復時間のあとに離散的な反射が届きはじめ、
-   * 時間とともに反射の密度が上がって連続的な唸りになる（＝ゴロゴロ）。
+   *
+   * 最寄りの反射面までの往復時間のあとに反射が届きはじめ、反射の密度は
+   * 時間の 2 乗で増えて（Schroeder）すぐに重なり合い、連続した唸りになる。
+   * ここを疎なままにすると、一発ずつの反射が独立して聞こえてしまい、
+   * ゴロゴロではなく「まばらな拍手」のように聞こえるので、
+   * diffuse 秒で飽和するところまで密度を上げている。
    */
   _buildReverbIR() {
     const e = this.env;
@@ -151,9 +208,10 @@ export class AudioEngine {
       for (let i = start; i < n; i++) {
         const t = (i - start) / sr;
         const decay = Math.exp(-3.5 * t / e.length);
-        // 反射の密度は時間とともに増える（初期は疎な離散エコー）
-        const density = clamp(e.density * (0.15 + t * 1.8) / sr, 0, 1);
-        const hit = Math.random() < density ? (Math.random() * 2 - 1) : 0;
+        // 反射密度 ∝ t²。diffuse 秒で飽和して連続的な唸りになる。
+        const u = t / e.diffuse;
+        const density = clamp(u * u, 0.004, 1);
+        const hit = Math.random() < density ? (Math.random() * 2 - 1) / Math.sqrt(density) : 0;
         lp = lp * damp + hit * (1 - damp);
         d[i] = lp * decay;
       }
@@ -482,19 +540,13 @@ export class AudioEngine {
     this._enqueue(o.pos, o.vel, (when, prop) => {
       const ctx = this.ctx;
       const dist = Math.max(this.minDistance, prop.distance);
-      const { input, latency } = this._path(when, prop, o.pos, 0.20 * Math.cbrt(Math.max(o.charge, 0.02)));
+      const { input, latency } = this._path(when, prop, o.pos, 0.42 * Math.cbrt(Math.max(o.charge, 0.02)));
       const t = Math.max(ctx.currentTime + 0.002, when - latency);
-      const dur = 0.035 + Math.random() * 0.05;
-      const ns = this._noiseSource(t, dur, 1.6 + Math.random() * 0.8);
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.value = 1800 + Math.random() * 3200;
-      bp.Q.value = 0.9;
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0, t);
-      g.gain.linearRampToValueAtTime(1, t + 0.0008);
-      g.gain.exponentialRampToValueAtTime(0.0005, t + dur);
-      ns.connect(bp); bp.connect(g); g.connect(input);
+      const src = ctx.createBufferSource();
+      src.buffer = this.cracklePool[(Math.random() * this.cracklePool.length) | 0];
+      src.playbackRate.value = 0.8 + Math.random() * 0.5;
+      src.connect(input);
+      src.start(t);
     });
   }
 

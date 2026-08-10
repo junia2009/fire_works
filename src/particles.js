@@ -46,7 +46,7 @@ export class ParticleSystem {
     this.events = [];           // 燃焼イベント（音や次段の玉に使う）
     this.quality = 1.0;         // 尾を引く粒の密度スケール
     // 爆ぜる星は数百個あるので、音源分布からこの割合だけ抽出して発音する
-    this.crackleSampling = 0.09;
+    this.crackleSampling = 0.17;
     this.timeScale = 1.0;
     this.smokeEnabled = true;
 
