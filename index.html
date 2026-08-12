@@ -6,7 +6,13 @@
 <title>花火シミュレーター — 物理演算による打ち上げ花火</title>
 <meta name="description" content="空気抵抗・風・燃焼・黒体放射・音速までモデル化した、物理演算ベースの打ち上げ花火シミュレーター。">
 <meta name="theme-color" content="#05070f">
+<link rel="manifest" href="./manifest.webmanifest">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎆</text></svg>">
+<link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="花火">
+<meta name="mobile-web-app-capable" content="yes">
 <link rel="stylesheet" href="./style.css">
 </head>
 <body>
@@ -48,6 +54,8 @@
     <div id="panel-head">
       <strong>設定</strong>
       <span class="dim">ドラッグで視点 / ホイールでズーム / Space で打ち上げ / H でUI非表示</span>
+      <button id="pwa-install" class="pwa-btn" type="button" hidden>ホーム画面に追加</button>
+      <button id="pwa-update" class="pwa-btn update" type="button" hidden>新しい版があります — 更新</button>
     </div>
     <div id="panel-body"></div>
     <footer id="panel-foot">
