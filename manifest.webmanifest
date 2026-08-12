@@ -1,0 +1,36 @@
+{
+  "id": "./",
+  "name": "花火シミュレーター",
+  "short_name": "花火",
+  "description": "空気抵抗・風・星の燃焼・黒体放射・音速までモデル化した、物理演算ベースの打ち上げ花火シミュレーター。",
+  "lang": "ja",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["fullscreen", "standalone", "minimal-ui"],
+  "background_color": "#05070f",
+  "theme_color": "#05070f",
+  "categories": ["entertainment", "education"],
+  "icons": [
+    { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "screenshots": [
+    {
+      "src": "./icons/screenshot-wide.png",
+      "sizes": "1280x720",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "尺玉の開発と水面への映り込み"
+    },
+    {
+      "src": "./icons/screenshot-narrow.png",
+      "sizes": "720x1280",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "尺玉の開発と水面への映り込み"
+    }
+  ]
+}

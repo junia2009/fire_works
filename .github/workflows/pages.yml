@@ -26,6 +26,11 @@ jobs:
 
       - uses: actions/configure-pages@v5
 
+      # Service Worker のキャッシュ名をコミット SHA にする。
+      # ここを変えないとブラウザが更新を検出せず、古い版が残り続ける。
+      - name: Service Worker にビルド ID を焼き込む
+        run: sed -i "s/__BUILD_ID__/${GITHUB_SHA}/" sw.js
+
       # ビルド工程はない（素の ES Modules + WebGL2）ので、そのまま publish する
       - uses: actions/upload-pages-artifact@v3
         with:

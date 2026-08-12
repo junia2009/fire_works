@@ -6,6 +6,7 @@ import { ParticleSystem, T_SHELL } from './particles.js';
 import { Renderer } from './renderer.js';
 import { AudioEngine, ENVIRONMENTS } from './audio.js';
 import { buildPanel } from './ui.js';
+import { setupPWA, isStandalone } from './pwa.js';
 import { COMPOSITIONS } from './color.js';
 import {
   SHELLS, SHELL_KEYS, PATTERNS, PATTERN_KEYS,
@@ -648,6 +649,40 @@ function updateReadout() {
 
 document.getElementById('loading').style.display = 'none';
 requestAnimationFrame(frame);
+
+// ---------------------------------------------------------------------------
+// PWA（オフライン動作・ホーム画面への追加・更新の通知）
+// ---------------------------------------------------------------------------
+
+const installBtn = document.getElementById('pwa-install');
+const updateBtn = document.getElementById('pwa-update');
+
+setupPWA({
+  onUpdateReady(apply) {
+    updateBtn.hidden = false;
+    updateBtn.onclick = () => {
+      updateBtn.disabled = true;
+      updateBtn.textContent = '更新しています…';
+      apply(); // 差し替え後、Service Worker 側の通知で自動的に再読み込みされる
+    };
+    showToast('新しい版があります');
+  },
+  onInstallable(prompt) {
+    installBtn.hidden = false;
+    installBtn.onclick = async () => {
+      installBtn.disabled = true;
+      const outcome = await prompt();
+      if (outcome !== 'accepted') installBtn.disabled = false;
+    };
+  },
+  onInstalled() {
+    installBtn.hidden = true;
+    showToast('ホーム画面に追加しました');
+  },
+});
+
+// ホーム画面から起動したときは全画面で見せる
+if (isStandalone()) document.body.classList.add('standalone');
 
 // コンソールから物理パラメータを触れるようにしておく
 window.fireworks = {
