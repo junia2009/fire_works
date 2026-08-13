@@ -2,7 +2,8 @@
 //
 // 「それらしい効果音」ではなく、爆風の波形と伝播そのものを組み立てている。
 //
-//   音源  : Friedlander 波（爆風の圧力波形）。立ち上がり時間は距離とともに鈍る。
+//   音源  : 衝撃波（Friedlander 波）・胴鳴り・星の点火のうなり・乱流散乱の 4 層。
+//           正圧相 T がスペクトルのピーク f = 1/(2πT) を決める。
 //   伝播  : 遅延（風の移流込み）・1/r の球面拡散・ISO 9613-1 の周波数別大気吸収
 //           （FIR に焼いて畳み込む）・水面/地面での反射・風上側の影の領域。
 //   定位  : HRTF パンナー。直接音と反射音を別々の方向から鳴らす。
@@ -277,39 +278,149 @@ export class AudioEngine {
   // -------------------------------------------------------------------------
 
   /**
-   * Friedlander 波：p(t) = P·(1 − t/T)·e^{−t/T}
-   * 瞬間的に立ち上がって指数的に落ち、負圧相を経て戻る、爆風の標準的な波形。
+   * 破裂音の音源波形。
    *
-   *  T（正圧相の継続時間）は Sachs スケーリングで薬量^(1/3) に比例し、
-   *  伝播とともに非線形効果で伸びる（∝ r^{1/4}）。
-   *  立ち上がり時間 τ は距離とともに鈍る。**遠くの花火から「パンッ」という
-   *  破裂感が消えて「ドーン」になるのはこれが原因** なので、距離の関数にしてある。
+   * 実測の花火騒音は、数百 m の地点で 1/3 オクターブのピークが 80〜200 Hz に来て、
+   * 500 Hz〜1 kHz まで裾を引く。そこへ着地させるために 4 層で組む。
+   *
+   *  1. 衝撃波   Friedlander 波 p(t) = P(1−t/T)e^{−t/T}
+   *              スペクトルは |F(ω)| = ω/(1/T² + ω²) で、ピークは f = 1/(2πT)。
+   *              つまり **T が音の高さそのものを決める**。割薬は黒色火薬 100 g 程度なので
+   *              正圧相は 1 ms 前後（TNT 級のスケーリングを当てると 10 ms 台になり、
+   *              ピークが 16 Hz まで落ちて可聴域から消えてしまう）。
+   *  2. 胴鳴り   破裂で押し出された高温ガス球が周囲の空気を押し返して振動する。
+   *              「ドーン」と聞こえる主成分はここで、共振器で作る。
+   *  3. 燃焼のうなり 数百個の星がいっせいに点火して燃え広がる広帯域の音。
+   *              高域を含むので、遠距離では大気吸収でほとんど消える。
+   *  4. 乱流散乱 大気の渦を通って多重経路で届くため、波面が滲んで角が取れる。
+   *              遠い花火の輪郭が甘くなる主因。距離とともに広がりを増やす。
    */
-  _shock(charge, distance, sharp) {
+  _burstBuffer(charge, distance, sharp) {
     const sr = this.ctx.sampleRate;
-    const key = `${Math.round(charge * 20)}_${Math.round(Math.log(Math.max(distance, 20)) * 12)}_${sharp ? 1 : 0}`;
+    const key = `${Math.round(charge * 12)}_${Math.round(Math.log(Math.max(distance, 20)) * 8)}_${sharp ? 1 : 0}`;
     const cached = this._shockCache.get(key);
     if (cached) return cached;
 
+    const dist = Math.max(distance, 40);
     const w13 = Math.cbrt(Math.max(charge, 0.02));
-    const T = (sharp ? 0.0032 : 0.0062) * w13 * Math.pow(Math.max(distance, 30) / 100, 0.25);
-    const rise = clamp(4.0e-6 * Math.pow(Math.max(distance, 10), 0.9), 4e-5, 0.03) * (sharp ? 0.55 : 1);
-    const len = Math.max(64, Math.ceil((rise + T * 9) * sr));
+    // 正圧相。薬量^(1/3) に比例し、伝播とともに非線形効果で伸びる（∝ r^{1/4}）。
+    const T = (sharp ? 0.00042 : 0.00090) * w13 * Math.pow(dist / 100, 0.25);
+    const fPeak = 1 / (2 * Math.PI * T);
+    // 立ち上がり時間。伝播とともに鈍る。ソニックブームの実測（成層圏から
+    // 15 km 伝わって 1〜10 ms）を基準に外挿すると、数百 m では 0.1〜0.4 ms。
+    // ここを長く取りすぎると中域まで削れて「こもった太鼓」になる。
+    const rise = clamp(7.0e-7 * Math.pow(Math.max(dist, 10), 0.87), 2e-5, 0.02) * (sharp ? 0.5 : 1);
+
+    // 乱流による多重経路。渦を通るたびに波面の一部が散らされるので、
+    // 距離が伸びるほど主経路から散乱成分へエネルギーが移り、輪郭が甘くなる。
+    const scatterFrac = clamp(dist / 2200, 0, 0.62);
+    const taps = Math.round(clamp(2 + dist / 130, 1, 16));
+    const spread = clamp(0.0006 * Math.pow(dist / 100, 1.15), 0, 0.05);
+
+    // 胴鳴りの減衰。高温ガス球の脈動は 1 周期ほどで減衰しきる（鐘のように
+    // 鳴り続けはしない）ので、周期に対する比で決める。ここを長くすると
+    // 純音の「ボッ」になってしまい、破裂音に聞こえない。
+    const bodyCycles = sharp ? 0.5 : 0.8;
+    const bodyTau = bodyCycles / fPeak;
+    const roarDur = sharp ? 0.10 : (0.14 + 0.12 * w13);
+    const tail = Math.max(bodyTau * 8, roarDur) + spread + rise + T * 12;
+    const len = Math.max(128, Math.ceil(tail * sr));
+
     const buf = this.ctx.createBuffer(1, len, sr);
     const d = buf.getChannelData(0);
+
+    // --- 1) 衝撃波（乱流で散った複数経路の重ね合わせ） ---
+    const shock = new Float32Array(len);
+    // 散乱成分は指数的に減衰する尾として分布させる
+    const gains = [1 - scatterFrac];
+    const offs = [0];
+    let scatterSum = 0;
+    const rawScatter = [];
+    for (let k = 1; k < taps; k++) {
+      const u = k / taps;
+      const g = Math.exp(-2.2 * u) * (0.4 + 0.6 * Math.random());
+      rawScatter.push(g);
+      scatterSum += g;
+      offs.push(spread * u * (0.6 + 0.8 * Math.random()));
+    }
+    for (const g of rawScatter) gains.push(scatterFrac * g / (scatterSum || 1));
+
+    let ampSum = 0;
+    for (let k = 0; k < gains.length; k++) {
+      const off = offs[k];
+      const gain = gains[k];
+      ampSum += gain;
+      const i0 = Math.floor(off * sr);
+      const span = Math.min(len - i0, Math.ceil((rise + T * 12) * sr));
+      for (let i = 0; i < span; i++) {
+        const t = i / sr;
+        const lead = t < rise ? smoothstep(0, rise, t) : 1;
+        const tt = Math.max(0, t - rise);
+        shock[i0 + i] += gain * lead * (1 - tt / T) * Math.exp(-tt / T);
+      }
+    }
+    for (let i = 0; i < len; i++) shock[i] /= ampSum;
+
+    // --- 2) 胴鳴り（高温ガス球の脈動）。衝撃波で共振器を叩く ---
+    const body = new Float32Array(len);
+    const modes = [
+      { f: fPeak * 0.9, tau: bodyTau, g: 1.0 },
+      { f: fPeak * 2.4, tau: bodyTau * 0.5, g: 0.35 },
+    ];
+    for (const m of modes) {
+      const w = 2 * Math.PI * Math.min(m.f, sr * 0.45) / sr;
+      const r = Math.exp(-1 / (m.tau * sr));
+      const a1 = 2 * r * Math.cos(w);
+      const a2 = -r * r;
+      let y1 = 0, y2 = 0;
+      for (let i = 0; i < len; i++) {
+        const y = shock[i] + a1 * y1 + a2 * y2;
+        y2 = y1; y1 = y;
+        body[i] += y * m.g * (1 - r);
+      }
+    }
+
+    // --- 3) 星の点火のうなり（広帯域）。少し遅れて立ち上がる ---
+    const roar = new Float32Array(len);
+    {
+      const delay = Math.floor((rise + T * 2) * sr);
+      const atk = 0.010 * sr;
+      // 2 極のバンドパス。玉が大きいほど燃える量が多く、うなりは低くなる。
+      const roarF = (sharp ? 1400 : 700) * Math.sqrt(1.26 / w13);
+      const wc = 2 * Math.PI * Math.min(roarF, sr * 0.45) / sr;
+      const rr = Math.exp(-Math.PI * (sharp ? 1600 : 900) / sr);
+      const a1 = 2 * rr * Math.cos(wc), a2 = -rr * rr;
+      let y1 = 0, y2 = 0, hp = 0, prev = 0;
+      for (let i = delay; i < len; i++) {
+        const t = (i - delay) / sr;
+        if (t > roarDur) break;
+        const env = Math.min(1, (i - delay) / atk) * Math.pow(1 - t / roarDur, 1.8);
+        const x = (Math.random() * 2 - 1) * env;
+        const y = x + a1 * y1 + a2 * y2;
+        y2 = y1; y1 = y;
+        // 直流を抜く
+        hp = 0.995 * (hp + y - prev); prev = y;
+        roar[i] += hp * (1 - rr);
+      }
+    }
+
+    // --- 混合 ---
+    // 広帯域の骨格は衝撃波が担う（|F(ω)| は f_peak を境に ±6 dB/oct の
+    // なだらかな山になり、これが破裂音のスペクトルそのもの）。
+    // 胴鳴りは低域に厚みを足すだけの脇役に留める。
+    const bodyMix = sharp ? 0.05 : 0.10;
+    // うなりは点火する星の数に比例する。小玉でこれを効かせすぎると
+    // 「パン」ではなく「シュッ」という擦れた音になってしまう。
+    const roarMix = (sharp ? 0.22 : 0.15) * w13;
     let peak = 1e-6;
     for (let i = 0; i < len; i++) {
-      const t = i / sr;
-      const lead = t < rise ? smoothstep(0, rise, t) : 1;
-      const tt = Math.max(0, t - rise);
-      const p = (1 - tt / T) * Math.exp(-tt / T);
-      d[i] = lead * p;
+      d[i] = shock[i] + body[i] * bodyMix + roar[i] * roarMix;
       const a = Math.abs(d[i]);
       if (a > peak) peak = a;
     }
     for (let i = 0; i < len; i++) d[i] /= peak;
 
-    if (this._shockCache.size > 160) this._shockCache.clear();
+    if (this._shockCache.size > 120) this._shockCache.clear();
     this._shockCache.set(key, buf);
     return buf;
   }
@@ -467,33 +578,20 @@ export class AudioEngine {
       const dist = Math.max(this.minDistance, prop.distance);
       const charge = o.charge * (o.boom ?? 1);
       // 爆風の音圧は Sachs スケーリングで薬量^(1/3) に比例
-      const amp = 1.50 * Math.cbrt(Math.max(charge, 0.02));
+      const amp = 1.60 * Math.cbrt(Math.max(charge, 0.02));
 
       const { input, latency } = this._path(when, prop, o.pos, amp);
       const t = Math.max(ctx.currentTime + 0.002, when - latency);
 
       // 1) 衝撃波そのもの
       const shock = ctx.createBufferSource();
-      shock.buffer = this._shock(charge, dist, !!o.sharp);
+      shock.buffer = this._burstBuffer(charge, dist, !!o.sharp);
       // 玉自体が動いているぶんのドップラー
       shock.playbackRate.value = clamp(dopplerRate(o.pos, o.vel, this._listener.pos, prop.speed), 0.5, 2);
       const sg = ctx.createGain();
       sg.gain.value = 1;
       shock.connect(sg); sg.connect(input);
       shock.start(t);
-
-      // 2) 玉皮の破片と星の点火による広帯域成分（衝撃波のすぐ後ろ）
-      const nd = o.sharp ? 0.09 : 0.22;
-      const ns = this._noiseSource(t + 0.004, nd, 1);
-      const nf = ctx.createBiquadFilter();
-      nf.type = 'lowpass';
-      nf.frequency.setValueAtTime(o.sharp ? 6000 : 2600, t);
-      nf.frequency.exponentialRampToValueAtTime(320, t + nd);
-      const ng = ctx.createGain();
-      ng.gain.setValueAtTime(0, t + 0.004);
-      ng.gain.linearRampToValueAtTime(0.34 * (o.sharp ? 1.5 : 1), t + 0.012);
-      ng.gain.exponentialRampToValueAtTime(0.0004, t + nd);
-      ns.connect(nf); nf.connect(ng); ng.connect(input);
 
       this._reverbSend(input, charge, dist);
     });
@@ -509,7 +607,7 @@ export class AudioEngine {
       const t = Math.max(ctx.currentTime + 0.002, when - latency);
 
       const shock = ctx.createBufferSource();
-      shock.buffer = this._shock(o.charge * 0.5, Math.max(dist, 60), false);
+      shock.buffer = this._burstBuffer(o.charge * 0.6, Math.max(dist, 60), false);
       shock.connect(input);
       shock.start(t);
 
@@ -520,10 +618,10 @@ export class AudioEngine {
       const bp = ctx.createBiquadFilter();
       bp.type = 'bandpass';
       bp.frequency.value = f;
-      bp.Q.value = 5;
+      bp.Q.value = 2.2; // 鋭すぎると純音の「ボッ」になる
       const g = ctx.createGain();
       g.gain.setValueAtTime(0, t);
-      g.gain.linearRampToValueAtTime(0.5, t + 0.006);
+      g.gain.linearRampToValueAtTime(0.22, t + 0.006);
       g.gain.exponentialRampToValueAtTime(0.0005, t + 0.34);
       ns.connect(bp); bp.connect(g); g.connect(input);
 
@@ -559,7 +657,7 @@ export class AudioEngine {
       const { input, latency } = this._path(when, prop, o.pos, 1.2 * Math.cbrt(charge));
       const t = Math.max(ctx.currentTime + 0.002, when - latency);
       const shock = ctx.createBufferSource();
-      shock.buffer = this._shock(charge, dist, true);
+      shock.buffer = this._burstBuffer(charge, dist, true);
       shock.connect(input);
       shock.start(t);
       this._reverbSend(input, charge, dist);
